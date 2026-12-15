@@ -1,5 +1,5 @@
-
 name: Build VisBridge APK
+
 on:
   push:
   workflow_dispatch:
@@ -20,14 +20,24 @@ jobs:
 
       - name: Generate Source Code & Build APK
         run: |
-          mkdir -p src/com/my/visbridge classes
+          mkdir -p src/com/my/visbridge classes res/xml
+
+          cat << 'EOF' > res/xml/acc_config.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault|flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="100" />
+          EOF
 
           cat << 'EOF' > AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="com.my.visbridge"
-              android:versionCode="1"
-              android:versionName="1.0">
+              android:versionCode="2"
+              android:versionName="1.1">
               <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="24" />
               <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -39,6 +49,15 @@ jobs:
                       </intent-filter>
                   </activity>
                   <service android:name=".OverlayService" android:exported="false" />
+                  <service android:name=".SmartAccessibilityService"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data android:name="android.accessibilityservice"
+                          android:resource="@xml/acc_config" />
+                  </service>
                   <receiver android:name=".BootReceiver" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.BOOT_COMPLETED" />
@@ -73,11 +92,11 @@ jobs:
                   sp = getSharedPreferences("vis_prefs", MODE_PRIVATE);
                   LinearLayout layout = new LinearLayout(this);
                   layout.setOrientation(LinearLayout.VERTICAL);
-                  layout.setPadding(50, 40, 50, 40);
+                  layout.setPadding(50, 30, 50, 30);
 
                   TextView title = new TextView(this);
-                  title.setText("监控透明热区设置（单击进可视对讲，长按2秒回本页）");
-                  title.setTextSize(18);
+                  title.setText("监控透明热区 v1.1（仅在桌面生效，进入其他页面自动隐藏）");
+                  title.setTextSize(17);
                   layout.addView(title);
 
                   Button btnPerm = new Button(this);
@@ -92,6 +111,15 @@ jobs:
                       }
                   });
                   layout.addView(btnPerm);
+
+                  Button btnAcc = new Button(this);
+                  btnAcc.setText("0.5 开启智能隐藏（前往无障碍开启“监控快捷桥”）");
+                  btnAcc.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                      }
+                  });
+                  layout.addView(btnAcc);
 
                   Button btnEdit = new Button(this);
                   btnEdit.setText("1. 开启红框校准模式（拖动对准“视频监控”）");
@@ -162,7 +190,6 @@ jobs:
           import android.content.SharedPreferences;
           import android.graphics.Color;
           import android.graphics.PixelFormat;
-          import android.os.Build;
           import android.os.IBinder;
           import android.view.Gravity;
           import android.view.MotionEvent;
@@ -172,13 +199,29 @@ jobs:
           import android.widget.Toast;
 
           public class OverlayService extends Service {
+              public static volatile boolean isEditMode = false;
+              private static OverlayService instance;
               private WindowManager wm;
               private TextView overlayView;
               private WindowManager.LayoutParams params;
               private SharedPreferences sp;
+
+              public static void setOverlayVisible(final boolean visible) {
+                  if (instance != null && instance.overlayView != null && !isEditMode) {
+                      instance.overlayView.post(new Runnable() {
+                          @Override public void run() {
+                              if (instance != null && instance.overlayView != null && !isEditMode) {
+                                  instance.overlayView.setVisibility(visible ? View.VISIBLE : View.GONE);
+                              }
+                          }
+                      });
+                  }
+              }
+
               @Override public IBinder onBind(Intent intent) { return null; }
               @Override public void onCreate() {
                   super.onCreate();
+                  instance = this;
                   wm = (WindowManager) getSystemService(WINDOW_SERVICE);
                   sp = getSharedPreferences("vis_prefs", MODE_PRIVATE);
                   Notification notif = new Notification.Builder(this).setContentTitle("监控快捷桥运行中").setSmallIcon(android.R.drawable.ic_menu_camera).build();
@@ -186,6 +229,7 @@ jobs:
               }
               @Override public int onStartCommand(Intent intent, int flags, int startId) {
                   boolean editMode = intent != null && intent.getBooleanExtra("editMode", false);
+                  isEditMode = editMode;
                   int x = sp.getInt("x", 350), y = sp.getInt("y", 100), w = sp.getInt("w", 260), h = sp.getInt("h", 180);
                   if (overlayView == null) {
                       overlayView = new TextView(this);
@@ -200,6 +244,7 @@ jobs:
                       params.x = x; params.y = y; params.width = w; params.height = h;
                       wm.updateViewLayout(overlayView, params);
                   }
+                  overlayView.setVisibility(View.VISIBLE);
                   if (editMode) {
                       overlayView.setBackgroundColor(Color.parseColor("#88FF0000"));
                       overlayView.setText("按住拖动\n对准视频监控");
@@ -240,8 +285,48 @@ jobs:
               }
               @Override public void onDestroy() {
                   super.onDestroy();
+                  instance = null;
                   if (overlayView != null && wm != null) { wm.removeView(overlayView); overlayView = null; }
               }
+          }
+          EOF
+
+          cat << 'EOF' > src/com/my/visbridge/SmartAccessibilityService.java
+          package com.my.visbridge;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.view.accessibility.AccessibilityNodeInfo;
+          import java.util.List;
+
+          public class SmartAccessibilityService extends AccessibilityService {
+              @Override
+              public void onAccessibilityEvent(AccessibilityEvent event) {
+                  if (OverlayService.isEditMode) return;
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null) return;
+                  try {
+                      CharSequence pkg = root.getPackageName();
+                      if (pkg != null && pkg.toString().equals(getPackageName())) {
+                          OverlayService.setOverlayVisible(false);
+                          return;
+                      }
+                      List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText("视频监控");
+                      boolean isHome = (nodes != null && !nodes.isEmpty());
+                      OverlayService.setOverlayVisible(isHome);
+                      if (nodes != null) {
+                          for (AccessibilityNodeInfo n : nodes) {
+                              if (n != null) n.recycle();
+                          }
+                      }
+                  } catch (Exception ignored) {
+                  } finally {
+                      root.recycle();
+                  }
+              }
+
+              @Override
+              public void onInterrupt() {}
           }
           EOF
 
@@ -269,7 +354,8 @@ jobs:
 
           BT="$ANDROID_HOME/build-tools/30.0.3"
           JAR="$ANDROID_HOME/platforms/android-24/android.jar"
-          "$BT/aapt2" link -o unsigned.apk -I "$JAR" --manifest AndroidManifest.xml
+          "$BT/aapt2" compile --dir res -o res.zip
+          "$BT/aapt2" link -o unsigned.apk -I "$JAR" --manifest AndroidManifest.xml res.zip
           javac -source 1.8 -target 1.8 -cp "$JAR" -d classes src/com/my/visbridge/*.java
           "$BT/d8" --lib "$JAR" --output . classes/com/my/visbridge/*.class
           zip -q -u unsigned.apk classes.dex
@@ -282,5 +368,3 @@ jobs:
         with:
           name: VisBridge-APK
           path: VisBridge.apk
-
-
