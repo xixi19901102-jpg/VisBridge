@@ -1,0 +1,286 @@
+
+name: Build VisBridge APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android 7.0 SDK & Build-Tools
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-24" "build-tools;30.0.3"
+
+      - name: Generate Source Code & Build APK
+        run: |
+          mkdir -p src/com/my/visbridge classes
+
+          cat << 'EOF' > AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.my.visbridge"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="24" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <application android:label="监控快捷桥" android:icon="@android:drawable/ic_menu_camera">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false" />
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > src/com/my/visbridge/MainActivity.java
+          package com.my.visbridge;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private SharedPreferences sp;
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  sp = getSharedPreferences("vis_prefs", MODE_PRIVATE);
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setPadding(50, 40, 50, 40);
+
+                  TextView title = new TextView(this);
+                  title.setText("监控透明热区设置（单击进可视对讲，长按2秒回本页）");
+                  title.setTextSize(18);
+                  layout.addView(title);
+
+                  Button btnPerm = new Button(this);
+                  btnPerm.setText("0. 检查/开启悬浮窗权限");
+                  btnPerm.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(MainActivity.this)) {
+                              startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+                          } else {
+                              Toast.makeText(MainActivity.this, "悬浮窗权限已开启", Toast.LENGTH_SHORT).show();
+                          }
+                      }
+                  });
+                  layout.addView(btnPerm);
+
+                  Button btnEdit = new Button(this);
+                  btnEdit.setText("1. 开启红框校准模式（拖动对准“视频监控”）");
+                  btnEdit.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) { startOverlay(true); }
+                  });
+                  layout.addView(btnEdit);
+
+                  TextView tvW = new TextView(this); tvW.setText("调整热区宽度："); layout.addView(tvW);
+                  SeekBar sbW = new SeekBar(this); sbW.setMax(500); sbW.setProgress(sp.getInt("w", 260) - 80);
+                  sbW.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean f) { sp.edit().putInt("w", p + 80).apply(); startOverlay(true); }
+                      public void onStartTrackingTouch(SeekBar s) {}
+                      public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  layout.addView(sbW);
+
+                  TextView tvH = new TextView(this); tvH.setText("调整热区高度："); layout.addView(tvH);
+                  SeekBar sbH = new SeekBar(this); sbH.setMax(400); sbH.setProgress(sp.getInt("h", 180) - 80);
+                  sbH.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int p, boolean f) { sp.edit().putInt("h", p + 80).apply(); startOverlay(true); }
+                      public void onStartTrackingTouch(SeekBar s) {}
+                      public void onStopTrackingTouch(SeekBar s) {}
+                  });
+                  layout.addView(sbH);
+
+                  Button btnLock = new Button(this);
+                  btnLock.setText("2. 锁定为透明生效模式（隐形并启用开机自启）");
+                  btnLock.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          sp.edit().putBoolean("enabled", true).apply();
+                          startOverlay(false);
+                          Toast.makeText(MainActivity.this, "已锁定透明生效！回到主界面测试吧", Toast.LENGTH_SHORT).show();
+                          finish();
+                      }
+                  });
+                  layout.addView(btnLock);
+
+                  Button btnStop = new Button(this);
+                  btnStop.setText("3. 关闭悬浮热区");
+                  btnStop.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          sp.edit().putBoolean("enabled", false).apply();
+                          stopService(new Intent(MainActivity.this, OverlayService.class));
+                      }
+                  });
+                  layout.addView(btnStop);
+                  setContentView(layout);
+              }
+              private void startOverlay(boolean editMode) {
+                  if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "请先点第0步开启悬浮窗权限", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  Intent i = new Intent(this, OverlayService.class);
+                  i.putExtra("editMode", editMode);
+                  startService(i);
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/com/my/visbridge/OverlayService.java
+          package com.my.visbridge;
+
+          import android.app.Notification;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class OverlayService extends Service {
+              private WindowManager wm;
+              private TextView overlayView;
+              private WindowManager.LayoutParams params;
+              private SharedPreferences sp;
+              @Override public IBinder onBind(Intent intent) { return null; }
+              @Override public void onCreate() {
+                  super.onCreate();
+                  wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  sp = getSharedPreferences("vis_prefs", MODE_PRIVATE);
+                  Notification notif = new Notification.Builder(this).setContentTitle("监控快捷桥运行中").setSmallIcon(android.R.drawable.ic_menu_camera).build();
+                  startForeground(1, notif);
+              }
+              @Override public int onStartCommand(Intent intent, int flags, int startId) {
+                  boolean editMode = intent != null && intent.getBooleanExtra("editMode", false);
+                  int x = sp.getInt("x", 350), y = sp.getInt("y", 100), w = sp.getInt("w", 260), h = sp.getInt("h", 180);
+                  if (overlayView == null) {
+                      overlayView = new TextView(this);
+                      overlayView.setGravity(Gravity.CENTER);
+                      overlayView.setTextColor(Color.WHITE);
+                      int type = Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE;
+                      params = new WindowManager.LayoutParams(w, h, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT);
+                      params.gravity = Gravity.TOP | Gravity.START;
+                      params.x = x; params.y = y;
+                      wm.addView(overlayView, params);
+                  } else {
+                      params.x = x; params.y = y; params.width = w; params.height = h;
+                      wm.updateViewLayout(overlayView, params);
+                  }
+                  if (editMode) {
+                      overlayView.setBackgroundColor(Color.parseColor("#88FF0000"));
+                      overlayView.setText("按住拖动\n对准视频监控");
+                      overlayView.setOnClickListener(null);
+                      overlayView.setOnLongClickListener(null);
+                      overlayView.setOnTouchListener(new View.OnTouchListener() {
+                          private int initX, initY; private float touchX, touchY;
+                          @Override public boolean onTouch(View v, MotionEvent event) {
+                              switch (event.getAction()) {
+                                  case MotionEvent.ACTION_DOWN: initX = params.x; initY = params.y; touchX = event.getRawX(); touchY = event.getRawY(); return true;
+                                  case MotionEvent.ACTION_MOVE: params.x = initX + (int) (event.getRawX() - touchX); params.y = initY + (int) (event.getRawY() - touchY); wm.updateViewLayout(overlayView, params); return true;
+                                  case MotionEvent.ACTION_UP: sp.edit().putInt("x", params.x).putInt("y", params.y).apply(); return true;
+                              }
+                              return false;
+                          }
+                      });
+                  } else {
+                      overlayView.setBackgroundColor(Color.TRANSPARENT);
+                      overlayView.setText("");
+                      overlayView.setOnTouchListener(null);
+                      overlayView.setOnClickListener(new View.OnClickListener() {
+                          @Override public void onClick(View v) {
+                              Intent launch = getPackageManager().getLaunchIntentForPackage("com.hik.visapp");
+                              if (launch != null) { launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(launch); }
+                              else { Toast.makeText(OverlayService.this, "未找到可视对讲", Toast.LENGTH_SHORT).show(); }
+                          }
+                      });
+                      overlayView.setOnLongClickListener(new View.OnLongClickListener() {
+                          @Override public boolean onLongClick(View v) {
+                              Intent cfg = new Intent(OverlayService.this, MainActivity.class);
+                              cfg.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              startActivity(cfg);
+                              return true;
+                          }
+                      });
+                  }
+                  return START_STICKY;
+              }
+              @Override public void onDestroy() {
+                  super.onDestroy();
+                  if (overlayView != null && wm != null) { wm.removeView(overlayView); overlayView = null; }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > src/com/my/visbridge/BootReceiver.java
+          package com.my.visbridge;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override public void onReceive(Context context, Intent intent) {
+                  if (Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
+                      SharedPreferences sp = context.getSharedPreferences("vis_prefs", Context.MODE_PRIVATE);
+                      if (sp.getBoolean("enabled", false)) {
+                          Intent service = new Intent(context, OverlayService.class);
+                          service.putExtra("editMode", false);
+                          context.startService(service);
+                      }
+                  }
+              }
+          }
+          EOF
+
+          BT="$ANDROID_HOME/build-tools/30.0.3"
+          JAR="$ANDROID_HOME/platforms/android-24/android.jar"
+          "$BT/aapt2" link -o unsigned.apk -I "$JAR" --manifest AndroidManifest.xml
+          javac -source 1.8 -target 1.8 -cp "$JAR" -d classes src/com/my/visbridge/*.java
+          "$BT/d8" --lib "$JAR" --output . classes/com/my/visbridge/*.class
+          zip -q -u unsigned.apk classes.dex
+          "$BT/zipalign" -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore debug.keystore -storepass 123456 -alias mykey -keypass 123456 -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=VisBridge"
+          "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:123456 --out VisBridge.apk aligned.apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VisBridge-APK
+          path: VisBridge.apk
+
+
